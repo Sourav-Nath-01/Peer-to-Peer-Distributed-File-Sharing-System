@@ -1,10 +1,6 @@
-# AOS Assignment 3  
---------------------
+
 **Peer-to-Peer Distributed File Sharing System**  
 ----------------------------------------------------
-NAME: Sourav Nath
-ROLL: 2025201054
-PROGRAMME: M.TECH in CSE
 
 ## 📌 Overview  
 ===============
