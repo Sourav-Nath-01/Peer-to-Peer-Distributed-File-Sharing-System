@@ -9,6 +9,9 @@
 #include <vector>
 using namespace std;
 struct User {
+    // PBKDF2-HMAC-SHA1 encoded hash (see common/crypto.h), never the
+    // plaintext password. create_user/login are the only places that
+    // ever see the plaintext.
     string password;
     bool logged_in;
 };

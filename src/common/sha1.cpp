@@ -153,6 +153,12 @@ std::string sha1_hex(const void* data, std::size_t len) {
     return to_hex_lower(out, 20);
 }
 
+void sha1_raw(const void* data, std::size_t len, unsigned char out[20]) {
+    SHA1 sha;
+    sha.update((const uint8_t*)data, len);
+    sha.digest(out);
+}
+
 std::string sha1_hex_string(const std::string &s) {
     return sha1_hex(s.data(), s.size());
 }

@@ -12,6 +12,7 @@
 #include <sys/stat.h>
 #include <fcntl.h>
 #include "../common/sha1.h"
+#include "../common/protocol.h"
 #include <iostream>
 #include <memory>
 #include <map>
@@ -20,7 +21,14 @@
 #include <atomic>
 
 using namespace std;
+
+// Maps a filename this client has uploaded/downloaded to its on-disk path.
+// Written from the REPL thread (upload_file, and after a completed
+// download), read from every listener worker thread answering
+// REQUEST_PIECE - guarded by file_paths_mtx rather than left as a bare
+// std::map shared across threads.
 map<string, string> file_paths;
+mutex file_paths_mtx;
 vector<pair<string, int>> parse_tracker_file(const string &path)
 {
     vector<pair<string, int>> trackers;
@@ -105,34 +113,78 @@ void start_listener(const string &my_ip, int my_port)
                         }
                     }
 
-                    if (tokens.size() == 3 && tokens[0] == "REQUEST_PIECE") {
+                    if (tokens.size() == 3 && tokens[0] == protocol::verb::REQUEST_PIECE) {
                         string filename = tokens[1];
-                        int piece_index = stoi(tokens[2]);
-
-                        const size_t PIECE_SIZE = 512 * 1024;
-                        off_t offset = (off_t)piece_index * PIECE_SIZE;
-
-                        string filepath = filename;
-                        if (file_paths.count(filename)) {
-                            filepath = file_paths[filename];
+                        int piece_index = -1;
+                        bool index_ok = true;
+                        try {
+                            piece_index = stoi(tokens[2]);
+                        } catch (const std::exception &) {
+                            index_ok = false;
                         }
-                        int fd = open(filepath.c_str(), O_RDONLY);
-                        if (fd >= 0) {
-                            lseek(fd, offset, SEEK_SET);
-                            vector<char> piece(PIECE_SIZE);
-                            int m = read(fd, piece.data(), PIECE_SIZE);
-                            if (m > 0) {
-                                
-                                string header = "PIECE " + filename + " " +
-                                                to_string(piece_index) + " " +
-                                                to_string(m) + "\n";
-                                write(c, header.c_str(), header.size());
-                                write(c, piece.data(), m);
+
+                        // Only ever serve a path we ourselves registered via
+                        // file_paths (populated by our own upload_file /
+                        // completed-download calls). No fallback to the raw
+                        // requested filename: that fallback used to let any
+                        // peer read an arbitrary path on this host (e.g.
+                        // "REQUEST_PIECE /etc/passwd 0").
+                        string filepath;
+                        bool have_path = false;
+                        {
+                            lock_guard<mutex> lock(file_paths_mtx);
+                            auto it = file_paths.find(filename);
+                            if (it != file_paths.end()) {
+                                filepath = it->second;
+                                have_path = true;
                             }
-                            close(fd);
-                        } else {
+                        }
+
+                        if (!index_ok || piece_index < 0 || !have_path) {
                             string err = "ERROR File not found\n";
                             write(c, err.c_str(), err.size());
+                        } else {
+                            const size_t PIECE_SIZE = protocol::PIECE_SIZE;
+                            off_t offset = (off_t)piece_index * PIECE_SIZE;
+
+                            int fd = open(filepath.c_str(), O_RDONLY);
+                            if (fd >= 0) {
+                                lseek(fd, offset, SEEK_SET);
+                                vector<char> piece(PIECE_SIZE);
+
+                                // Loop the read: a single read() on a regular
+                                // file can return fewer bytes than requested
+                                // even before EOF (e.g. interrupted by a
+                                // signal), which used to make this send a
+                                // truncated piece with a header claiming the
+                                // full size.
+                                size_t total = 0;
+                                while (total < PIECE_SIZE) {
+                                    ssize_t r = read(fd, piece.data() + total, PIECE_SIZE - total);
+                                    if (r == 0) break; // EOF - last (possibly partial) piece
+                                    if (r < 0) {
+                                        if (errno == EINTR) continue;
+                                        total = 0;
+                                        break;
+                                    }
+                                    total += (size_t)r;
+                                }
+
+                                if (total > 0) {
+                                    string header = "PIECE " + filename + " " +
+                                                    to_string(piece_index) + " " +
+                                                    to_string(total) + "\n";
+                                    write(c, header.c_str(), header.size());
+                                    write(c, piece.data(), total);
+                                } else {
+                                    string err = "ERROR File not found\n";
+                                    write(c, err.c_str(), err.size());
+                                }
+                                close(fd);
+                            } else {
+                                string err = "ERROR File not found\n";
+                                write(c, err.c_str(), err.size());
+                            }
                         }
                     }
                 }
@@ -180,7 +232,7 @@ int connect_with_failover(const vector<pair<string, int>> &trackers)
 }
 vector<string> compute_piece_hashes(const string &filepath, size_t &filesize)
 {
-    const size_t PIECE_SIZE = 512 * 1024;
+    const size_t PIECE_SIZE = protocol::PIECE_SIZE;
     vector<string> hashes;
     filesize = 0;
 
@@ -220,7 +272,12 @@ string request_piece_from_peer(const string &peer, const string &filename, int p
     if (pos == string::npos)
         return "Invalid peer format";
     string ip = peer.substr(0, pos);
-    int port = stoi(peer.substr(pos + 1));
+    int port;
+    try {
+        port = stoi(peer.substr(pos + 1));
+    } catch (const std::exception &) {
+        return "Invalid peer format";
+    }
 
     int sock = socket(AF_INET, SOCK_STREAM, 0);
     if (sock < 0)
@@ -255,7 +312,7 @@ string request_piece_from_peer(const string &peer, const string &filename, int p
             FD_ZERO(&write_fds);
             FD_SET(sock, &write_fds);
             struct timeval timeout;
-            timeout.tv_sec = 3;
+            timeout.tv_sec = protocol::PEER_CONNECT_TIMEOUT_SEC;
             timeout.tv_usec = 0;
             if (select(sock + 1, NULL, &write_fds, NULL, &timeout) <= 0)
             {
@@ -283,7 +340,7 @@ string request_piece_from_peer(const string &peer, const string &filename, int p
     }
 
     struct timeval read_timeout;
-    read_timeout.tv_sec = 5;
+    read_timeout.tv_sec = protocol::PEER_READ_TIMEOUT_SEC;
     read_timeout.tv_usec = 0;
     if (setsockopt(sock, SOL_SOCKET, SO_RCVTIMEO, &read_timeout, sizeof(read_timeout)) < 0)
     {
@@ -515,7 +572,10 @@ int main(int argc, char *argv[])
             for (auto &h : piece_hashes)
                 out += " " + h;
             out += "\n";
-            file_paths[filename] = filepath;
+            {
+                lock_guard<mutex> lock(file_paths_mtx);
+                file_paths[filename] = filepath;
+            }
 
             if (send(sockfd, out.c_str(), out.size(), 0) < 0)
             {
@@ -624,7 +684,7 @@ int main(int argc, char *argv[])
                 continue;
             }
 
-            int total_pieces = (filesize + (512 * 1024 - 1)) / (512 * 1024);
+            int total_pieces = (filesize + (protocol::PIECE_SIZE - 1)) / protocol::PIECE_SIZE;
             int fd = open(dest_path.c_str(), O_CREAT | O_WRONLY | O_TRUNC, 0666);
             if (fd < 0)
             {
@@ -668,7 +728,7 @@ int main(int argc, char *argv[])
                         const string &peer = seeders[seeder_idx];
 
                         vector<char> piece;
-                        string err = request_piece_from_peer(peer, filename, i, 512 * 1024, piece);
+                        string err = request_piece_from_peer(peer, filename, i, protocol::PIECE_SIZE, piece);
                         if (!err.empty())
                         {
                             attempt++;
@@ -688,7 +748,7 @@ int main(int argc, char *argv[])
                             continue;
                         }
 
-                        if (pwrite(fd, piece.data(), piece.size(), (off_t)i * 512 * 1024) < 0)
+                        if (pwrite(fd, piece.data(), piece.size(), (off_t)i * protocol::PIECE_SIZE) < 0)
                         {
                             perror("pwrite");
                             attempt++;
@@ -717,7 +777,7 @@ int main(int argc, char *argv[])
             int hw_threads = hw ? (int)hw : 4;
             int seed_factor = std::max(1, (int)seeders.size() * 2);
             int num_threads = std::min(seed_factor, hw_threads * 2);
-            num_threads = std::min(num_threads, 16);
+            num_threads = std::min(num_threads, protocol::MAX_DOWNLOAD_THREADS);
 
             vector<thread> threads;
             for (int t = 0; t < num_threads; t++)
@@ -739,6 +799,16 @@ int main(int argc, char *argv[])
                 }
 
                 cout << "Download complete. Registering as a new seeder..." << endl;
+
+                // Without this, the tracker would list us as a seeder for
+                // `filename` but our own listener would refuse every
+                // REQUEST_PIECE for it: file_paths only knows the file
+                // under `filename`, not the dest_path it was actually
+                // downloaded to.
+                {
+                    lock_guard<mutex> lock(file_paths_mtx);
+                    file_paths[filename] = dest_path;
+                }
 
                 size_t new_filesize = 0;
                 vector<string> new_piece_hashes = compute_piece_hashes(dest_path, new_filesize);

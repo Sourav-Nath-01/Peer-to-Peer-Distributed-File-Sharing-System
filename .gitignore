@@ -1,0 +1,14 @@
+# Build output
+build/
+*.o
+tracker
+client
+
+# Editor / OS noise
+.vscode/
+*.swp
+.DS_Store
+
+# Runtime artifacts from local testing (downloaded files, uploaded test payloads)
+downloads/
+*.bin
