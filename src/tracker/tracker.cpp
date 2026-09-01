@@ -7,6 +7,8 @@
 #include <arpa/inet.h>
 #include <unistd.h>
 #include <fcntl.h>
+#include <sys/stat.h>
+#include <cstdio>
 #include <cstring>
 #include <vector>
 
@@ -45,69 +47,130 @@ vector<string> split_lines(const string &s) {
     return lines;
 }
 
-// Applies both a full-state snapshot (serialize_state()) and a single
-// incremental event (one line, sent as "SYNC <line>" by propagate_to_peer)
-// since both use the same per-record token format. Malformed lines are
-// skipped rather than allowed to crash the tracker via an uncaught
-// std::stoi/std::stoull exception - a peer sending a corrupt sync payload
-// should not be able to take the whole coordination layer down.
+// ---------------------------------------------------------------------
+// Lamport clock + last-writer-wins merge rule
+// ---------------------------------------------------------------------
+// Every mutable fact (is this user logged in, is this group deleted, is
+// this user a member/requester/seeder) carries a (version, origin) pair.
+// The record with the higher version wins a merge; a tie is broken by
+// origin id. Applying a record - whether it came from a peer's real-time
+// push, a peer's full-state pull, or our own WAL on restart - always
+// goes through the same comparison, so there is exactly one place that
+// decides what "the current state of a fact" means.
+bool is_newer(uint64_t new_version, int new_origin, uint64_t old_version, int old_origin) {
+    if (new_version != old_version) return new_version > old_version;
+    return new_origin > old_origin;
+}
+
+// Caller must hold tracker.mtx. Advances the local clock past any version
+// this tracker has observed from any source, so the next version it mints
+// is guaranteed greater than anything seen so far.
+void observe_version_locked(uint64_t remote_version) {
+    if (remote_version > tracker.lamport_clock) tracker.lamport_clock = remote_version;
+}
+
+// Caller must hold tracker.mtx.
+uint64_t next_version_locked() {
+    return ++tracker.lamport_clock;
+}
+
+bool group_exists_locked(const string &gid) {
+    auto it = tracker.groups.find(gid);
+    return it != tracker.groups.end() && !it->second.deleted;
+}
+
+// ---------------------------------------------------------------------
+// Applying records
+// ---------------------------------------------------------------------
+// One textual format serves three roles: a single real-time SYNC event
+// ("SYNC <record>"), a full-state snapshot (many records, newline
+// separated - see serialize_state_locked), and the on-disk WAL (the
+// exact same records, replayed in the order they were written). All
+// three are parsed by the same function, so there is no second format to
+// keep in sync with the first.
 //
-// NOTE: this is a plain union merge with no version/timestamp comparison,
-// so out-of-order or duplicate delivery is merge-safe but a delete that
-// races an insert can still resurrect state. Real convergence (version
-// vectors + tombstones) is tracked as future work; see project roadmap.
-void apply_serialized_state(const string &data) {
+// Record grammar (fields beyond the identifying key are version-guarded
+// via VersionedPresence/deleted+version+origin, except FILE and ADDR
+// which have no delete operation and are plain upserts):
+//   USER    <uid> <passhash> <logged:0|1> <version> <origin>
+//   ADDR    <uid> <ip> <port>
+//   GROUP   <gid> <owner> <deleted:0|1> <version> <origin>
+//   MEMBER  <gid> <uid> <present:0|1> <version> <origin>
+//   REQUEST <gid> <uid> <present:0|1> <version> <origin>
+//   FILE    <gid> <fname> <filesize> <filehash> [piecehash...]
+//   SEEDER  <gid> <fname> <uid> <present:0|1> <version> <origin>
+void apply_serialized_state_locked(const string &data) {
     vector<string> lines = split_lines(data);
-    lock_guard<mutex> lock(tracker.mtx);
 
     for (auto &line : lines) {
         vector<string> tokens = split(line);
         if (tokens.empty()) continue;
 
         try {
-            if (tokens[0] == "USER" && tokens.size() >= 4) {
-                string user = tokens[1];
+            if (tokens[0] == "USER" && tokens.size() >= 6) {
+                string uid = tokens[1];
                 string passhash = tokens[2];
                 bool logged = stoi(tokens[3]) != 0;
-                tracker.users[user] = {passhash, logged};
-            }
-            else if (tokens[0] == "ADDR" && tokens.size() >= 4) {
-                string user = tokens[1];
-                string ip = tokens[2];
-                int port = stoi(tokens[3]);
-                tracker.user_addr[user] = {ip, port};
-            }
-            else if (tokens[0] == "GROUP" && tokens.size() >= 3) {
-                string gid = tokens[1];
-                string owner = tokens[2];
-                tracker.groups[gid].owner = owner;
-            }
-            else if (tokens[0] == "MEMBER" && tokens.size() >= 3) {
-                string gid = tokens[1];
-                string user = tokens[2];
-                tracker.groups[gid].members.insert(user);
-            }
-            else if (tokens[0] == "MEMBER_LEAVE" && tokens.size() >= 3) {
-                string gid = tokens[1];
-                string user = tokens[2];
-                if (tracker.groups.count(gid)) {
-                    tracker.groups[gid].members.erase(user);
-                    if (tracker.groups[gid].owner == user) {
-                        tracker.groups.erase(gid);
-                    }
+                uint64_t version = stoull(tokens[4]);
+                int origin = stoi(tokens[5]);
+                observe_version_locked(version);
+
+                User &u = tracker.users[uid];
+                if (is_newer(version, origin, u.version, u.origin)) {
+                    u.password = passhash;
+                    u.logged_in = logged;
+                    u.version = version;
+                    u.origin = origin;
                 }
             }
-            else if (tokens[0] == "REQUEST" && tokens.size() >= 3) {
-                string gid = tokens[1];
-                string user = tokens[2];
-                tracker.groups[gid].requests.insert(user);
+            else if (tokens[0] == "ADDR" && tokens.size() >= 4) {
+                string uid = tokens[1];
+                string ip = tokens[2];
+                int port = stoi(tokens[3]);
+                tracker.user_addr[uid] = {ip, port};
             }
-            else if (tokens[0] == "ACCEPT" && tokens.size() >= 3) {
+            else if (tokens[0] == "GROUP" && tokens.size() >= 6) {
                 string gid = tokens[1];
-                string user = tokens[2];
-                if (tracker.groups.count(gid)) {
-                    tracker.groups[gid].requests.erase(user);
-                    tracker.groups[gid].members.insert(user);
+                string owner = tokens[2];
+                bool deleted = stoi(tokens[3]) != 0;
+                uint64_t version = stoull(tokens[4]);
+                int origin = stoi(tokens[5]);
+                observe_version_locked(version);
+
+                Group &g = tracker.groups[gid];
+                if (is_newer(version, origin, g.version, g.origin)) {
+                    if (!deleted) g.owner = owner;
+                    g.deleted = deleted;
+                    g.version = version;
+                    g.origin = origin;
+                }
+            }
+            else if (tokens[0] == "MEMBER" && tokens.size() >= 6) {
+                string gid = tokens[1], uid = tokens[2];
+                bool present = stoi(tokens[3]) != 0;
+                uint64_t version = stoull(tokens[4]);
+                int origin = stoi(tokens[5]);
+                observe_version_locked(version);
+
+                VersionedPresence &vp = tracker.groups[gid].members[uid];
+                if (is_newer(version, origin, vp.version, vp.origin)) {
+                    vp.present = present;
+                    vp.version = version;
+                    vp.origin = origin;
+                }
+            }
+            else if (tokens[0] == "REQUEST" && tokens.size() >= 6) {
+                string gid = tokens[1], uid = tokens[2];
+                bool present = stoi(tokens[3]) != 0;
+                uint64_t version = stoull(tokens[4]);
+                int origin = stoi(tokens[5]);
+                observe_version_locked(version);
+
+                VersionedPresence &vp = tracker.groups[gid].requests[uid];
+                if (is_newer(version, origin, vp.version, vp.origin)) {
+                    vp.present = present;
+                    vp.version = version;
+                    vp.origin = origin;
                 }
             }
             else if (tokens[0] == "FILE" && tokens.size() >= 4) {
@@ -123,28 +186,189 @@ void apply_serialized_state(const string &data) {
                     }
                 }
             }
-            else if (tokens[0] == "SEEDER" && tokens.size() >= 4) {
+            else if (tokens[0] == "SEEDER" && tokens.size() >= 7) {
                 string gid = tokens[1], fname = tokens[2], uid = tokens[3];
-                tracker.group_files[gid][fname].seeders.insert(uid);
-            }
-            else if (tokens[0] == "STOP_SHARE" && tokens.size() >= 4) {
-                string gid = tokens[1], fname = tokens[2], uid = tokens[3];
-                if (tracker.group_files.count(gid) && tracker.group_files[gid].count(fname)) {
-                    tracker.group_files[gid][fname].seeders.erase(uid);
+                bool present = stoi(tokens[4]) != 0;
+                uint64_t version = stoull(tokens[5]);
+                int origin = stoi(tokens[6]);
+                observe_version_locked(version);
+
+                VersionedPresence &vp = tracker.group_files[gid][fname].seeders[uid];
+                if (is_newer(version, origin, vp.version, vp.origin)) {
+                    vp.present = present;
+                    vp.version = version;
+                    vp.origin = origin;
                 }
             }
         } catch (const std::exception &e) {
-            cerr << "[sync] Skipping malformed sync line: \"" << line << "\" (" << e.what() << ")\n";
+            cerr << "[sync] Skipping malformed record: \"" << line << "\" (" << e.what() << ")\n";
             continue;
         }
     }
 }
 
-// Full-state pull, run on a timer against the peer tracker. Each iteration
-// opens a fresh connection, asks for the peer's whole state, applies it,
-// and closes - the peer closes its end right after replying (see the
-// SYNC_FULL_REQUEST handler in handle_client), so this recv loop
-// terminates on EOF instead of blocking forever.
+void apply_serialized_state(const string &data) {
+    lock_guard<mutex> lock(tracker.mtx);
+    apply_serialized_state_locked(data);
+}
+
+string serialize_state_locked() {
+    string data;
+
+    for (auto &kv : tracker.users) {
+        auto &u = kv.second;
+        data += "USER " + kv.first + " " + u.password + " " + (u.logged_in ? "1" : "0") + " " +
+                to_string(u.version) + " " + to_string(u.origin) + "\n";
+    }
+
+    for (auto &kv : tracker.user_addr) {
+        data += "ADDR " + kv.first + " " + kv.second.first + " " + to_string(kv.second.second) + "\n";
+    }
+
+    for (auto &kv : tracker.groups) {
+        auto &g = kv.second;
+        data += "GROUP " + kv.first + " " + g.owner + " " + (g.deleted ? "1" : "0") + " " +
+                to_string(g.version) + " " + to_string(g.origin) + "\n";
+        for (auto &m : g.members) {
+            data += "MEMBER " + kv.first + " " + m.first + " " + (m.second.present ? "1" : "0") + " " +
+                    to_string(m.second.version) + " " + to_string(m.second.origin) + "\n";
+        }
+        for (auto &r : g.requests) {
+            data += "REQUEST " + kv.first + " " + r.first + " " + (r.second.present ? "1" : "0") + " " +
+                    to_string(r.second.version) + " " + to_string(r.second.origin) + "\n";
+        }
+    }
+
+    for (auto &gkv : tracker.group_files) {
+        string gid = gkv.first;
+        for (auto &fkv : gkv.second) {
+            auto &f = fkv.second;
+            data += "FILE " + gid + " " + f.filename + " " + to_string(f.filesize) + " " + f.file_hash;
+            for (auto &h : f.piece_hashes) data += " " + h;
+            data += "\n";
+            for (auto &s : f.seeders) {
+                data += "SEEDER " + gid + " " + f.filename + " " + s.first + " " + (s.second.present ? "1" : "0") +
+                        " " + to_string(s.second.version) + " " + to_string(s.second.origin) + "\n";
+            }
+        }
+    }
+    return data;
+}
+
+string serialize_state() {
+    lock_guard<mutex> lock(tracker.mtx);
+    return serialize_state_locked();
+}
+
+// ---------------------------------------------------------------------
+// Persistence (WAL + snapshot)
+// ---------------------------------------------------------------------
+// The on-disk format is the same record lines used everywhere else: the
+// WAL is an append-only log of every record this tracker has applied (in
+// the order it applied them), and a snapshot is one serialize_state_locked()
+// dump. Recovery replays the snapshot, then the WAL written since that
+// snapshot, through the exact same version-guarded apply_serialized_state
+// used for peer sync - there is no separate persistence format to keep in
+// sync with the replication format, and replay is naturally idempotent
+// (re-applying a record whose version is not newer than what's already
+// there is a no-op).
+
+void ensure_dir(const string &path) {
+    mkdir(path.c_str(), 0755); // ignore EEXIST - directory already there is fine
+}
+
+string read_whole_file(const string &path) {
+    int fd = open(path.c_str(), O_RDONLY);
+    if (fd < 0) return "";
+    string data;
+    char buf[65536];
+    ssize_t n;
+    while ((n = read(fd, buf, sizeof(buf))) > 0) data.append(buf, n);
+    close(fd);
+    return data;
+}
+
+void write_all(int fd, const string &data) {
+    size_t off = 0;
+    while (off < data.size()) {
+        ssize_t w = write(fd, data.data() + off, data.size() - off);
+        if (w <= 0) break;
+        off += (size_t)w;
+    }
+}
+
+// Caller must hold tracker.mtx.
+void wal_append_locked(const string &record) {
+    if (tracker.wal_fd < 0) return;
+    write_all(tracker.wal_fd, record + "\n");
+}
+
+// Applies a record, appends it to the WAL, and pushes it to the peer
+// tracker - the single path every state-changing command goes through so
+// "what does this record mean" is decided in exactly one place
+// (apply_serialized_state_locked) regardless of whether the mutation
+// originated locally or remotely. Caller must hold tracker.mtx.
+void apply_and_persist_and_propagate_locked(const string &record);
+
+// Caller must hold tracker.mtx. Rotates the WAL into a fresh snapshot:
+// write the snapshot to a temp file, fsync, rename over the old one
+// (atomic on the same filesystem), then do the same for a fresh empty
+// WAL. If the process dies between the two renames, the next startup
+// just replays a WAL that's already redundant with the snapshot it
+// followed - safe, since replay is idempotent.
+void write_snapshot_locked() {
+    string snap_tmp = tracker.snapshot_path + ".tmp";
+    int fd = open(snap_tmp.c_str(), O_CREAT | O_WRONLY | O_TRUNC, 0644);
+    if (fd >= 0) {
+        write_all(fd, serialize_state_locked());
+        fsync(fd);
+        close(fd);
+        rename(snap_tmp.c_str(), tracker.snapshot_path.c_str());
+    }
+
+    if (tracker.wal_fd >= 0) {
+        close(tracker.wal_fd);
+        tracker.wal_fd = -1;
+    }
+    string wal_tmp = tracker.wal_path + ".tmp";
+    int wfd = open(wal_tmp.c_str(), O_CREAT | O_WRONLY | O_TRUNC, 0644);
+    if (wfd >= 0) {
+        fsync(wfd);
+        close(wfd);
+        rename(wal_tmp.c_str(), tracker.wal_path.c_str());
+    }
+    tracker.wal_fd = open(tracker.wal_path.c_str(), O_CREAT | O_WRONLY | O_APPEND, 0644);
+}
+
+void snapshot_thread_fn() {
+    while (true) {
+        sleep(protocol::TRACKER_SNAPSHOT_INTERVAL_SEC);
+        lock_guard<mutex> lock(tracker.mtx);
+        write_snapshot_locked();
+    }
+}
+
+// Runs once at startup, before the tracker accepts any connections.
+void load_persisted_state() {
+    string snap = read_whole_file(tracker.snapshot_path);
+    if (!snap.empty()) {
+        cout << "[persistence] Loaded snapshot " << tracker.snapshot_path << "\n";
+        apply_serialized_state(snap);
+    }
+    string wal = read_whole_file(tracker.wal_path);
+    if (!wal.empty()) {
+        cout << "[persistence] Replaying WAL " << tracker.wal_path << "\n";
+        apply_serialized_state(wal);
+    }
+
+    lock_guard<mutex> lock(tracker.mtx);
+    tracker.wal_fd = open(tracker.wal_path.c_str(), O_CREAT | O_WRONLY | O_APPEND, 0644);
+}
+
+// ---------------------------------------------------------------------
+// Inter-tracker replication (real-time push + periodic full pull)
+// ---------------------------------------------------------------------
+
 void sync_with_peer() {
     while (true) {
         int sockfd = socket(AF_INET, SOCK_STREAM, 0);
@@ -179,10 +403,6 @@ void sync_with_peer() {
     }
 }
 
-// Fire-and-forget a single incremental event to the peer tracker: open a
-// connection, send one "SYNC <record line>" message, close. The receiving
-// tracker applies it via apply_serialized_state and its own read loop
-// naturally unblocks once we close here.
 void propagate_to_peer(const string &msg) {
     int sockfd = socket(AF_INET, SOCK_STREAM, 0);
     if (sockfd < 0) return;
@@ -203,42 +423,15 @@ void propagate_to_peer(const string &msg) {
     close(sockfd);
 }
 
-string serialize_state() {
-    lock_guard<mutex> lock(tracker.mtx);
-    string data;
-
-    for (auto &kv : tracker.users) {
-        data += "USER " + kv.first + " " + kv.second.password + " " + (kv.second.logged_in ? "1" : "0") + "\n";
-    }
-
-    for (auto &kv : tracker.user_addr) {
-        data += "ADDR " + kv.first + " " + kv.second.first + " " + to_string(kv.second.second) + "\n";
-    }
-
-    for (auto &kv : tracker.groups) {
-        data += "GROUP " + kv.first + " " + kv.second.owner + "\n";
-        for (auto &m : kv.second.members) {
-            data += "MEMBER " + kv.first + " " + m + "\n";
-        }
-        for (auto &r : kv.second.requests) {
-            data += "REQUEST " + kv.first + " " + r + "\n";
-        }
-    }
-
-    for (auto &gkv : tracker.group_files) {
-        string gid = gkv.first;
-        for (auto &fkv : gkv.second) {
-            auto &f = fkv.second;
-            data += "FILE " + gid + " " + f.filename + " " + to_string(f.filesize) + " " + f.file_hash;
-            for (auto &h : f.piece_hashes) data += " " + h;
-            data += "\n";
-            for (auto &s : f.seeders) {
-                data += "SEEDER " + gid + " " + f.filename + " " + s + "\n";
-            }
-        }
-    }
-    return data;
+void apply_and_persist_and_propagate_locked(const string &record) {
+    apply_serialized_state_locked(record);
+    wal_append_locked(record);
+    propagate_to_peer("SYNC " + record);
 }
+
+// ---------------------------------------------------------------------
+// Client control connection
+// ---------------------------------------------------------------------
 
 void handle_client(int client_sock) {
     string read_buffer;
@@ -293,9 +486,10 @@ void handle_client(int client_sock) {
                     if (tracker.users.count(userid)) reply = "Error: User already exists";
                     else {
                         string password_hash = crypto::hash_password(password);
-                        tracker.users[userid] = {password_hash, false};
+                        uint64_t v = next_version_locked();
+                        apply_and_persist_and_propagate_locked(
+                            "USER " + userid + " " + password_hash + " 0 " + to_string(v) + " " + to_string(tracker.tracker_id));
                         reply = "User created successfully";
-                        propagate_to_peer("SYNC USER " + userid + " " + password_hash + " 0");
                     }
                 }
             }
@@ -329,12 +523,14 @@ void handle_client(int client_sock) {
                         if (!parse_ok) {
                             reply = "Error: Invalid address format from client on login";
                         } else {
-                            tracker.users[userid].logged_in = true;
                             logged_in_userid = userid;
-                            tracker.user_addr[userid] = {ip, port};
+                            string passhash = tracker.users[userid].password;
+                            uint64_t v = next_version_locked();
+                            apply_and_persist_and_propagate_locked(
+                                "USER " + userid + " " + passhash + " 1 " + to_string(v) + " " + to_string(tracker.tracker_id));
+                            apply_and_persist_and_propagate_locked(
+                                "ADDR " + userid + " " + ip + " " + to_string(port));
                             reply = "Login successful";
-                            propagate_to_peer("SYNC USER " + userid + " " + tracker.users[userid].password + " 1");
-                            propagate_to_peer("SYNC ADDR " + userid + " " + ip + " " + to_string(port));
                         }
                     }
                 }
@@ -349,14 +545,21 @@ void handle_client(int client_sock) {
                     lock_guard<mutex> lock(tracker.mtx);
 
                     if (tracker.users.count(logged_in_userid)) {
-                        tracker.users[logged_in_userid].logged_in = false;
-                        propagate_to_peer("SYNC USER " + logged_in_userid + " " + tracker.users[logged_in_userid].password + " 0");
+                        string passhash = tracker.users[logged_in_userid].password;
+                        uint64_t v = next_version_locked();
+                        apply_and_persist_and_propagate_locked(
+                            "USER " + logged_in_userid + " " + passhash + " 0 " + to_string(v) + " " + to_string(tracker.tracker_id));
                     }
 
                     for (auto &group_pair : tracker.group_files) {
                         for (auto &file_pair : group_pair.second) {
-                            if (file_pair.second.seeders.erase(logged_in_userid) > 0) {
-                                propagate_to_peer("SYNC STOP_SHARE " + group_pair.first + " " + file_pair.first + " " + logged_in_userid);
+                            auto &seeders = file_pair.second.seeders;
+                            auto it = seeders.find(logged_in_userid);
+                            if (it != seeders.end() && it->second.present) {
+                                uint64_t v = next_version_locked();
+                                apply_and_persist_and_propagate_locked(
+                                    "SEEDER " + group_pair.first + " " + file_pair.first + " " + logged_in_userid +
+                                    " 0 " + to_string(v) + " " + to_string(tracker.tracker_id));
                             }
                         }
                     }
@@ -371,16 +574,16 @@ void handle_client(int client_sock) {
                 else {
                     lock_guard<mutex> lock(tracker.mtx);
                     string groupid = tokens[1];
-                    if (tracker.groups.count(groupid)) reply = "Error: Group already exists";
+                    if (group_exists_locked(groupid)) reply = "Error: Group already exists";
                     else {
                         string owner = logged_in_userid;
-                        Group g;
-                        g.owner = owner;
-                        g.members.insert(owner);
-                        tracker.groups[groupid] = g;
+                        uint64_t v1 = next_version_locked();
+                        apply_and_persist_and_propagate_locked(
+                            "GROUP " + groupid + " " + owner + " 0 " + to_string(v1) + " " + to_string(tracker.tracker_id));
+                        uint64_t v2 = next_version_locked();
+                        apply_and_persist_and_propagate_locked(
+                            "MEMBER " + groupid + " " + owner + " 1 " + to_string(v2) + " " + to_string(tracker.tracker_id));
                         reply = "Group created successfully";
-                        propagate_to_peer("SYNC GROUP " + groupid + " " + owner);
-                        propagate_to_peer("SYNC MEMBER " + groupid + " " + owner);
                     }
                 }
             }
@@ -396,12 +599,13 @@ void handle_client(int client_sock) {
                     string groupid = tokens[1];
                     string userid_requesting = logged_in_userid;
 
-                    if (!tracker.groups.count(groupid)) {
+                    if (!group_exists_locked(groupid)) {
                         reply = "Error: Group does not exist";
                     } else {
-                        tracker.groups[groupid].requests.insert(userid_requesting);
+                        uint64_t v = next_version_locked();
+                        apply_and_persist_and_propagate_locked(
+                            "REQUEST " + groupid + " " + userid_requesting + " 1 " + to_string(v) + " " + to_string(tracker.tracker_id));
                         reply = "Join request sent";
-                        propagate_to_peer("SYNC REQUEST " + groupid + " " + userid_requesting);
                     }
                 }
             }
@@ -412,30 +616,38 @@ void handle_client(int client_sock) {
                     lock_guard<mutex> lock(tracker.mtx);
                     string groupid = tokens[1];
                     string userid = logged_in_userid;
-                    if (!tracker.groups.count(groupid)) reply = "Error: Group does not exist";
-                    else if (!tracker.groups[groupid].members.count(userid)) reply = "Error: User not in group";
+                    if (!group_exists_locked(groupid)) reply = "Error: Group does not exist";
                     else {
-                        tracker.groups[groupid].members.erase(userid);
-                        if (tracker.groups[groupid].owner == userid) {
-                            tracker.groups.erase(groupid);
-                            reply = "Owner left, group deleted";
-                        } else {
-                            reply = "Left group successfully";
+                        Group &g = tracker.groups[groupid];
+                        auto mit = g.members.find(userid);
+                        bool is_member = mit != g.members.end() && mit->second.present;
+                        if (!is_member) reply = "Error: User not in group";
+                        else {
+                            string owner = g.owner;
+                            uint64_t v1 = next_version_locked();
+                            apply_and_persist_and_propagate_locked(
+                                "MEMBER " + groupid + " " + userid + " 0 " + to_string(v1) + " " + to_string(tracker.tracker_id));
+
+                            if (owner == userid) {
+                                uint64_t v2 = next_version_locked();
+                                apply_and_persist_and_propagate_locked(
+                                    "GROUP " + groupid + " " + owner + " 1 " + to_string(v2) + " " + to_string(tracker.tracker_id));
+                                reply = "Owner left, group deleted";
+                            } else {
+                                reply = "Left group successfully";
+                            }
                         }
-                        propagate_to_peer("SYNC MEMBER_LEAVE " + groupid + " " + userid);
                     }
                 }
             }
             else if (tokens[0] == verb::LIST_GROUPS) {
                 lock_guard<mutex> lock(tracker.mtx);
-                if (tracker.groups.empty()) {
-                    reply = "No groups available\n";
-                } else {
-                    reply = "Groups:\n";
-                    for (auto const& [groupid, group] : tracker.groups) {
-                        reply += "- " + groupid + "\n";
-                    }
+                string body;
+                for (auto const& [groupid, group] : tracker.groups) {
+                    if (group.deleted) continue;
+                    body += "- " + groupid + "\n";
                 }
+                reply = body.empty() ? "No groups available\n" : ("Groups:\n" + body);
             }
             else if (tokens[0] == verb::LIST_REQUESTS) {
                 if (tokens.size() != 2) reply = "Usage: list_requests <groupid>";
@@ -443,14 +655,14 @@ void handle_client(int client_sock) {
                 else {
                     lock_guard<mutex> lock(tracker.mtx);
                     string groupid = tokens[1];
-                    if (!tracker.groups.count(groupid)) reply = "Error: Group does not exist";
+                    if (!group_exists_locked(groupid)) reply = "Error: Group does not exist";
                     else if (tracker.groups[groupid].owner != logged_in_userid) reply = "Error: Only owner can view requests";
-                    else if (tracker.groups[groupid].requests.empty()) reply = "No pending requests";
                     else {
-                        reply = "Pending requests for " + groupid + ":\n";
-                        for (auto const& req : tracker.groups[groupid].requests) {
-                            reply += req + "\n";
+                        string body;
+                        for (auto const& [uid, vp] : tracker.groups[groupid].requests) {
+                            if (vp.present) body += uid + "\n";
                         }
+                        reply = body.empty() ? "No pending requests" : ("Pending requests for " + groupid + ":\n" + body);
                     }
                 }
             }
@@ -460,14 +672,22 @@ void handle_client(int client_sock) {
                 else {
                     lock_guard<mutex> lock(tracker.mtx);
                     string groupid = tokens[1], userid_to_accept = tokens[2];
-                    if (!tracker.groups.count(groupid)) reply = "Error: Group does not exist";
+                    if (!group_exists_locked(groupid)) reply = "Error: Group does not exist";
                     else if (tracker.groups[groupid].owner != logged_in_userid) reply = "Error: Only owner can accept requests";
-                    else if (!tracker.groups[groupid].requests.count(userid_to_accept)) reply = "Error: No such request";
                     else {
-                        tracker.groups[groupid].requests.erase(userid_to_accept);
-                        tracker.groups[groupid].members.insert(userid_to_accept);
-                        reply = "Request accepted";
-                        propagate_to_peer("SYNC ACCEPT " + groupid + " " + userid_to_accept);
+                        auto &reqs = tracker.groups[groupid].requests;
+                        auto rit = reqs.find(userid_to_accept);
+                        bool has_req = rit != reqs.end() && rit->second.present;
+                        if (!has_req) reply = "Error: No such request";
+                        else {
+                            uint64_t v1 = next_version_locked();
+                            apply_and_persist_and_propagate_locked(
+                                "REQUEST " + groupid + " " + userid_to_accept + " 0 " + to_string(v1) + " " + to_string(tracker.tracker_id));
+                            uint64_t v2 = next_version_locked();
+                            apply_and_persist_and_propagate_locked(
+                                "MEMBER " + groupid + " " + userid_to_accept + " 1 " + to_string(v2) + " " + to_string(tracker.tracker_id));
+                            reply = "Request accepted";
+                        }
                     }
                 }
             }
@@ -500,21 +720,22 @@ void handle_client(int client_sock) {
                             if (tokens.size() > 5) piece_hashes.assign(tokens.begin() + 5, tokens.end());
                         }
 
-                        if (!tracker.groups.count(groupid)) reply = "Error: Group does not exist";
-                        else if (!tracker.groups[groupid].members.count(userid)) reply = "Error: You are not a member of this group";
+                        if (!group_exists_locked(groupid)) reply = "Error: Group does not exist";
                         else {
-                            FileInfo &f = tracker.group_files[groupid][filename];
-                            f.filename = filename;
-                            f.filesize = filesize;
-                            f.file_hash = filehash;
-                            f.piece_hashes = piece_hashes;
-                            f.seeders.insert(userid);
-                            reply = "File uploaded successfully";
+                            auto &members = tracker.groups[groupid].members;
+                            auto mit = members.find(userid);
+                            bool is_member = mit != members.end() && mit->second.present;
+                            if (!is_member) reply = "Error: You are not a member of this group";
+                            else {
+                                string file_record = "FILE " + groupid + " " + filename + " " + to_string(filesize) + " " + filehash;
+                                for (auto &h : piece_hashes) file_record += " " + h;
+                                apply_and_persist_and_propagate_locked(file_record);
 
-                            string sync_file_line = "SYNC FILE " + groupid + " " + filename + " " + to_string(filesize) + " " + filehash;
-                            for (auto &h : piece_hashes) sync_file_line += " " + h;
-                            propagate_to_peer(sync_file_line);
-                            propagate_to_peer("SYNC SEEDER " + groupid + " " + filename + " " + userid);
+                                uint64_t v = next_version_locked();
+                                apply_and_persist_and_propagate_locked(
+                                    "SEEDER " + groupid + " " + filename + " " + userid + " 1 " + to_string(v) + " " + to_string(tracker.tracker_id));
+                                reply = "File uploaded successfully";
+                            }
                         }
                     }
                 }
@@ -526,7 +747,7 @@ void handle_client(int client_sock) {
                 } else {
                     lock_guard<mutex> lock(tracker.mtx);
                     string groupid = tokens[1];
-                    if (!tracker.groups.count(groupid)) {
+                    if (!group_exists_locked(groupid)) {
                         reply = "Error: Group does not exist\n";
                     } else {
                         reply = "Files in group " + groupid + ":\n";
@@ -535,11 +756,13 @@ void handle_client(int client_sock) {
                             reply += f.filename + " (" + to_string(f.filesize) + " bytes, hash=" + f.file_hash + ")\n";
 
                             reply += "  Seeders: ";
-                            if (f.seeders.empty()) reply += "None\n";
-                            else {
-                                for (auto &s : f.seeders) reply += s + " ";
-                                reply += "\n";
+                            bool any = false;
+                            for (auto &s : f.seeders) {
+                                if (!s.second.present) continue;
+                                reply += s.first + " ";
+                                any = true;
                             }
+                            reply += any ? "\n" : "None\n";
                         }
                     }
                 }
@@ -555,7 +778,7 @@ void handle_client(int client_sock) {
                     string filename = tokens[2];
 
                     lock_guard<mutex> lock(tracker.mtx);
-                    if (!tracker.groups.count(groupid)) {
+                    if (!group_exists_locked(groupid)) {
                         reply = "Error: Group does not exist";
                     } else if (!tracker.group_files[groupid].count(filename)) {
                         reply = "Error: File does not exist in group";
@@ -568,8 +791,9 @@ void handle_client(int client_sock) {
 
                         reply += "SEEDERS";
                         for (auto &s : f.seeders) {
-                            auto it_user = tracker.users.find(s);
-                            auto it_addr = tracker.user_addr.find(s);
+                            if (!s.second.present) continue;
+                            auto it_user = tracker.users.find(s.first);
+                            auto it_addr = tracker.user_addr.find(s.first);
                             if (it_user != tracker.users.end() && it_user->second.logged_in &&
                                 it_addr != tracker.user_addr.end()) {
                                 auto [ip, port] = it_addr->second;
@@ -590,17 +814,21 @@ void handle_client(int client_sock) {
                     string filename = tokens[2];
 
                     lock_guard<mutex> lock(tracker.mtx);
-                    if (!tracker.groups.count(groupid)) {
+                    if (!group_exists_locked(groupid)) {
                         reply = "Error: Group does not exist";
                     } else if (!tracker.group_files[groupid].count(filename)) {
                         reply = "Error: File does not exist in this group";
                     } else {
-                        FileInfo &f = tracker.group_files[groupid][filename];
-                        if (f.seeders.erase(logged_in_userid)) {
-                            reply = "Stopped sharing file " + filename;
-                            propagate_to_peer("SYNC STOP_SHARE " + groupid + " " + filename + " " + logged_in_userid);
-                        } else {
+                        auto &seeders = tracker.group_files[groupid][filename].seeders;
+                        auto sit = seeders.find(logged_in_userid);
+                        bool is_seeding = sit != seeders.end() && sit->second.present;
+                        if (!is_seeding) {
                             reply = "You were not seeding this file";
+                        } else {
+                            uint64_t v = next_version_locked();
+                            apply_and_persist_and_propagate_locked(
+                                "SEEDER " + groupid + " " + filename + " " + logged_in_userid + " 0 " + to_string(v) + " " + to_string(tracker.tracker_id));
+                            reply = "Stopped sharing file " + filename;
                         }
                     }
                 }
@@ -623,9 +851,11 @@ void handle_client(int client_sock) {
     if (!logged_in_userid.empty()) {
         lock_guard<mutex> lock(tracker.mtx);
         if (tracker.users.count(logged_in_userid)) {
-            tracker.users[logged_in_userid].logged_in = false;
+            string passhash = tracker.users[logged_in_userid].password;
+            uint64_t v = next_version_locked();
+            apply_and_persist_and_propagate_locked(
+                "USER " + logged_in_userid + " " + passhash + " 0 " + to_string(v) + " " + to_string(tracker.tracker_id));
             cout << "User '" << logged_in_userid << "' has disconnected and was logged out.\n";
-            propagate_to_peer("SYNC USER " + logged_in_userid + " " + tracker.users[logged_in_userid].password + " 0");
         }
     }
     close(client_sock);
@@ -724,6 +954,15 @@ int main(int argc, char* argv[]) {
         return 1;
     }
 
+    tracker.tracker_id = tracker_no;
+    string data_dir = "data";
+    string tracker_dir = data_dir + "/tracker" + to_string(tracker_no);
+    ensure_dir(data_dir);
+    ensure_dir(tracker_dir);
+    tracker.snapshot_path = tracker_dir + "/state.snapshot";
+    tracker.wal_path = tracker_dir + "/state.wal";
+    load_persisted_state();
+
     int sockfd = socket(AF_INET, SOCK_STREAM, 0);
     if (sockfd < 0) {
         perror("socket");
@@ -757,6 +996,7 @@ int main(int argc, char* argv[]) {
         sleep(1);
         sync_with_peer();
     }).detach();
+    thread(snapshot_thread_fn).detach();
     thread(handle_console_input).detach();
 
     while (true) {

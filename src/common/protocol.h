@@ -24,6 +24,10 @@ constexpr int PEER_READ_TIMEOUT_SEC = 5;
 constexpr int TRACKER_SYNC_INTERVAL_SEC = 5;
 constexpr int TRACKER_SYNC_RETRY_SEC = 2;
 
+// How often a tracker compacts its write-ahead log into a fresh snapshot
+// (see the "Persistence" section of tracker.cpp).
+constexpr int TRACKER_SNAPSHOT_INTERVAL_SEC = 20;
+
 // Control-connection line/scratch buffer size.
 constexpr std::size_t CONTROL_BUFFER_SIZE = 8192;
 

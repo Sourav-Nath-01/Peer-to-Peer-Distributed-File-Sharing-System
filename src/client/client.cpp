@@ -29,6 +29,14 @@ using namespace std;
 // std::map shared across threads.
 map<string, string> file_paths;
 mutex file_paths_mtx;
+
+// Serializes output from background download threads against each other
+// (a download's own progress lines can otherwise interleave with another
+// download's). The interactive REPL's own prompt/replies are not routed
+// through this lock - a background thread finishing mid-command can still
+// interleave with REPL output cosmetically; that's a known, accepted
+// limitation rather than a correctness issue.
+mutex cout_global_mutex;
 vector<pair<string, int>> parse_tracker_file(const string &path)
 {
     vector<pair<string, int>> trackers;
@@ -456,17 +464,322 @@ struct DownloadStatus
     string dest_path;
     size_t total_pieces;
     atomic<int> completed_pieces;
-    bool finished;
+    atomic<bool> finished;
+    atomic<bool> failed;
 
     DownloadStatus(string g, string f, string d, size_t t)
         : groupid(std::move(g)), filename(std::move(f)),
           dest_path(std::move(d)), total_pieces(t),
-          completed_pieces(0), finished(false) {}
+          completed_pieces(0), finished(false), failed(false) {}
 };
 
 map<string, vector<shared_ptr<DownloadStatus>>> user_downloads;
 string current_user = "";
+// Kept only so a background download's own tracker connection (see
+// run_download_worker) can log itself in before registering as a new
+// seeder - the shared interactive-REPL socket already authenticated as
+// this user, but a *second* connection is its own session as far as the
+// tracker is concerned and needs its own login.
+string current_password = "";
 mutex downloads_mtx;
+
+// --- Resume support: a "piecemap" sidecar next to the destination file ---
+//
+// One byte per piece - ASCII '1' once that piece has been hash-verified
+// and durably pwritten, '0' otherwise. A restart re-verifies every piece
+// the sidecar claims to have (cheap: one SHA1 of up to PIECE_SIZE bytes
+// each) before trusting it, so a sidecar left behind by a hard kill mid
+// -write can't make a corrupt piece look "done". Once the whole file's
+// SHA1 checks out the sidecar is deleted - it only needs to exist while a
+// download is incomplete.
+
+string piecemap_path_for(const string &dest_path) { return dest_path + ".piecemap"; }
+
+// Returns one byte (0/1) per piece if a sidecar matching total_pieces
+// exists, or an empty vector if there is none / it doesn't match (in
+// which case the caller should treat this as a fresh download).
+vector<char> load_piecemap(const string &path, size_t total_pieces)
+{
+    int fd = open(path.c_str(), O_RDONLY);
+    if (fd < 0) return {};
+    string data;
+    char buf[65536];
+    ssize_t n;
+    while ((n = read(fd, buf, sizeof(buf))) > 0) data.append(buf, n);
+    close(fd);
+    if (data.size() != total_pieces) return {};
+
+    vector<char> map(total_pieces);
+    for (size_t i = 0; i < total_pieces; i++) map[i] = (data[i] == '1') ? 1 : 0;
+    return map;
+}
+
+void write_piecemap_full(const string &path, const vector<char> &map)
+{
+    int fd = open(path.c_str(), O_CREAT | O_WRONLY | O_TRUNC, 0644);
+    if (fd < 0) return;
+    string data(map.size(), '0');
+    for (size_t i = 0; i < map.size(); i++) data[i] = map[i] ? '1' : '0';
+    size_t off = 0;
+    while (off < data.size())
+    {
+        ssize_t w = write(fd, data.data() + off, data.size() - off);
+        if (w <= 0) break;
+        off += (size_t)w;
+    }
+    close(fd);
+}
+
+void mark_piece_done(const string &path, size_t index)
+{
+    int fd = open(path.c_str(), O_WRONLY);
+    if (fd < 0) return;
+    char one = '1';
+    pwrite(fd, &one, 1, (off_t)index);
+    close(fd);
+}
+
+// Re-verifies every piece the sidecar claims to already have (correcting
+// the in-memory + on-disk map if a re-hash fails) and returns the piece
+// indices that still need to be fetched.
+vector<int> resume_scan(int dest_fd, const string &piecemap_path_str,
+                         const vector<string> &piece_hashes, size_t total_pieces,
+                         vector<char> &have_map)
+{
+    vector<int> needed;
+    vector<char> buf(protocol::PIECE_SIZE);
+    bool sidecar_dirty = false;
+
+    for (size_t i = 0; i < total_pieces; i++)
+    {
+        bool have = have_map[i] != 0;
+        if (have)
+        {
+            ssize_t r = pread(dest_fd, buf.data(), protocol::PIECE_SIZE, (off_t)i * protocol::PIECE_SIZE);
+            bool ok = r > 0 && i < piece_hashes.size() &&
+                      sha1_hex(buf.data(), (size_t)r) == piece_hashes[i];
+            if (!ok)
+            {
+                have = false;
+                have_map[i] = 0;
+                sidecar_dirty = true;
+            }
+        }
+        if (!have) needed.push_back((int)i);
+    }
+    if (sidecar_dirty) write_piecemap_full(piecemap_path_str, have_map);
+    return needed;
+}
+
+// Fetches (or resumes fetching) one file from a set of seeders, verifies
+// it, and registers this client as a new seeder. Runs on its own detached
+// thread so the REPL prompt is never blocked on a transfer - it opens its
+// own tracker control connection for the final auto-upload call rather
+// than touching the interactive REPL's shared `sockfd`, since two threads
+// writing/reading that socket unsynchronized would corrupt the protocol.
+void run_download_worker(string groupid, string filename, string dest_path,
+                          size_t filesize, string filehash,
+                          vector<string> piece_hashes, vector<string> seeders,
+                          shared_ptr<DownloadStatus> dl,
+                          vector<pair<string, int>> trackers,
+                          string username, string password, string my_listen_addr)
+{
+    int total_pieces = (int)((filesize + (protocol::PIECE_SIZE - 1)) / protocol::PIECE_SIZE);
+    string piecemap_path_str = piecemap_path_for(dest_path);
+
+    vector<char> have_map = load_piecemap(piecemap_path_str, (size_t)total_pieces);
+    bool resuming = !have_map.empty();
+
+    int fd;
+    if (resuming)
+    {
+        fd = open(dest_path.c_str(), O_CREAT | O_RDWR, 0666);
+    }
+    else
+    {
+        have_map.assign(total_pieces, 0);
+        fd = open(dest_path.c_str(), O_CREAT | O_RDWR | O_TRUNC, 0666);
+        if (fd >= 0) write_piecemap_full(piecemap_path_str, have_map);
+    }
+    if (fd < 0)
+    {
+        perror("[download] open dest");
+        dl->failed = true;
+        return;
+    }
+
+    vector<int> pieces_needed = resume_scan(fd, piecemap_path_str, piece_hashes, (size_t)total_pieces, have_map);
+    int already_have = total_pieces - (int)pieces_needed.size();
+    dl->completed_pieces = already_have;
+
+    {
+        lock_guard<mutex> lock(cout_global_mutex);
+        if (resuming && already_have > 0)
+            cout << "\n[" << filename << "] Resuming: " << already_have << "/" << total_pieces
+                 << " pieces already verified on disk.\n> " << flush;
+        cout << "\n[" << filename << "] Downloading (" << filesize << " bytes) using "
+             << seeders.size() << " seeder(s), " << pieces_needed.size() << " piece(s) to fetch\n> " << flush;
+    }
+
+    std::atomic<size_t> next_needed_idx(0);
+
+    auto worker = [&](int tid)
+    {
+        while (true)
+        {
+            size_t k = next_needed_idx.fetch_add(1);
+            if (k >= pieces_needed.size()) break;
+            int i = pieces_needed[k];
+
+            const int MAX_ATTEMPTS = 4;
+            int attempt = 0;
+            bool ok = false;
+            while (attempt < MAX_ATTEMPTS && !ok)
+            {
+                int seeder_idx = (i + attempt) % (int)seeders.size();
+                const string &peer = seeders[seeder_idx];
+
+                vector<char> piece;
+                string err = request_piece_from_peer(peer, filename, i, protocol::PIECE_SIZE, piece);
+                if (!err.empty())
+                {
+                    attempt++;
+                    this_thread::sleep_for(chrono::milliseconds(200 * attempt));
+                    continue;
+                }
+
+                string h = sha1_hex(piece.data(), piece.size());
+                if ((size_t)i < piece_hashes.size() && h != piece_hashes[i])
+                {
+                    attempt++;
+                    this_thread::sleep_for(chrono::milliseconds(100 * attempt));
+                    continue;
+                }
+
+                if (pwrite(fd, piece.data(), piece.size(), (off_t)i * protocol::PIECE_SIZE) < 0)
+                {
+                    attempt++;
+                    this_thread::sleep_for(chrono::milliseconds(100 * attempt));
+                    continue;
+                }
+
+                mark_piece_done(piecemap_path_str, (size_t)i);
+                dl->completed_pieces++;
+                ok = true;
+            }
+
+            if (!ok)
+            {
+                lock_guard<mutex> lock(cout_global_mutex);
+                cout << "\n[" << filename << "] Thread " << tid << ": failed piece " << i << " after retries\n> " << flush;
+            }
+        }
+    };
+
+    unsigned int hw = std::thread::hardware_concurrency();
+    int hw_threads = hw ? (int)hw : 4;
+    int seed_factor = std::max(1, (int)seeders.size() * 2);
+    int num_threads = std::min(seed_factor, hw_threads * 2);
+    num_threads = std::min(num_threads, protocol::MAX_DOWNLOAD_THREADS);
+
+    vector<thread> threads;
+    for (int t = 0; t < num_threads; t++)
+        threads.emplace_back(worker, t);
+    for (auto &th : threads)
+        th.join();
+
+    close(fd);
+
+    string finalhash = sha1_hex_file(dest_path);
+    bool verified = (finalhash == filehash);
+
+    {
+        lock_guard<mutex> lock(cout_global_mutex);
+        if (verified)
+            cout << "\n[" << filename << "] Download complete, verified SHA1: " << finalhash << "\n> " << flush;
+        else
+            cout << "\n[" << filename << "] Download finished but hash mismatch! Expected " << filehash
+                 << " got " << finalhash << "\n> " << flush;
+    }
+
+    if (!verified)
+    {
+        // Leave the sidecar in place: whatever pieces genuinely verified
+        // are still good, so a retry of the same command can resume from
+        // here instead of starting over.
+        dl->failed = true;
+        return;
+    }
+
+    unlink(piecemap_path_str.c_str());
+
+    // Without this, the tracker would list us as a seeder for `filename`
+    // but our own listener would refuse every REQUEST_PIECE for it:
+    // file_paths only knows the file under `filename`, not the dest_path
+    // it was actually downloaded to.
+    {
+        lock_guard<mutex> lock(file_paths_mtx);
+        file_paths[filename] = dest_path;
+    }
+    dl->finished = true;
+
+    size_t new_filesize = 0;
+    vector<string> new_piece_hashes = compute_piece_hashes(dest_path, new_filesize);
+    string new_full_hash = sha1_hex_file(dest_path);
+
+    if (new_full_hash.empty())
+    {
+        lock_guard<mutex> lock(cout_global_mutex);
+        cout << "\n[" << filename << "] Could not hash the downloaded file to register as seeder.\n> " << flush;
+        return;
+    }
+
+    // This is a brand new tracker connection, unrelated to the REPL's
+    // authenticated sockfd - it has to log in for itself before the
+    // tracker will accept an upload_file on it.
+    int reg_sock = connect_with_failover(trackers);
+    string confirmation;
+    if (reg_sock >= 0)
+    {
+        string login_cmd = "login " + username + " " + password + " " + my_listen_addr + "\n";
+        bool login_ok = false;
+        if (send(reg_sock, login_cmd.c_str(), login_cmd.size(), 0) >= 0)
+        {
+            char login_buf[512];
+            int login_n = recv(reg_sock, login_buf, sizeof(login_buf) - 1, 0);
+            login_ok = login_n > 0 && string(login_buf, login_n).find("Login successful") != string::npos;
+        }
+
+        if (!login_ok)
+        {
+            close(reg_sock);
+            reg_sock = -1;
+            confirmation = "(could not re-authenticate to register as seeder)";
+        }
+    }
+    if (reg_sock >= 0)
+    {
+        string auto_upload_cmd = "upload_file " + groupid + " " + filename + " " +
+                                  to_string(new_filesize) + " " + new_full_hash;
+        for (auto &h : new_piece_hashes) auto_upload_cmd += " " + h;
+        auto_upload_cmd += "\n";
+
+        if (send(reg_sock, auto_upload_cmd.c_str(), auto_upload_cmd.size(), 0) >= 0)
+        {
+            char temp_buf[2048];
+            int n_temp = recv(reg_sock, temp_buf, sizeof(temp_buf) - 1, 0);
+            if (n_temp > 0) confirmation = string(temp_buf, n_temp);
+        }
+        close(reg_sock);
+    }
+    else if (confirmation.empty())
+    {
+        confirmation = "(could not reach a tracker to confirm)";
+    }
+
+    lock_guard<mutex> lock(cout_global_mutex);
+    cout << "\n[" << filename << "] Registered as seeder. Tracker: " << confirmation << "\n> " << flush;
+}
 
 int main(int argc, char *argv[])
 {
@@ -590,13 +903,14 @@ int main(int argc, char *argv[])
         }
         else if (tokens[0] == "download_file")
         {
-
-            // for testing only
-            //    auto start = chrono::steady_clock::now();
-            //
             if (tokens.size() != 4)
             {
                 cout << "Usage: download_file <groupid> <filename> <destination_path>\n";
+                continue;
+            }
+            if (current_user.empty())
+            {
+                cout << "Error: You must be logged in to download a file.\n";
                 continue;
             }
             string groupid = tokens[1];
@@ -610,19 +924,35 @@ int main(int argc, char *argv[])
                 continue;
             }
 
+            // A successful reply here is two lines (FILEINFO then SEEDERS,
+            // with no trailing newline after SEEDERS), so "wait for
+            // SEEDERS to appear" is how we know we have the whole thing.
+            // But an error reply (wrong group, file not registered yet,
+            // etc.) is a single line with no terminator we can detect at
+            // all - without this timeout, a plain SEEDERS-substring wait
+            // blocks forever on any error, since nothing else is ever
+            // going to arrive on this idle connection. A short idle
+            // timeout stands in for the missing delimiter: once no more
+            // bytes turn up for a moment, whatever we have is complete.
+            struct timeval dl_timeout{0, 500000}; // 500ms
+            setsockopt(sockfd, SOL_SOCKET, SO_RCVTIMEO, &dl_timeout, sizeof(dl_timeout));
+
             string reply;
             char buf[4096];
             while (true)
             {
                 int n = recv(sockfd, buf, sizeof(buf) - 1, 0);
                 if (n <= 0)
-                    break; // connection closed or error
+                    break; // connection closed, error, or our idle timeout fired
                 buf[n] = '\0';
                 reply += buf;
                 // stop once we've seen the SEEDERS line
                 if (reply.find("SEEDERS") != string::npos)
                     break;
             }
+
+            struct timeval no_timeout{0, 0};
+            setsockopt(sockfd, SOL_SOCKET, SO_RCVTIMEO, &no_timeout, sizeof(no_timeout));
 
             if (reply.empty())
             {
@@ -684,182 +1014,24 @@ int main(int argc, char *argv[])
                 continue;
             }
 
-            int total_pieces = (filesize + (protocol::PIECE_SIZE - 1)) / protocol::PIECE_SIZE;
-            int fd = open(dest_path.c_str(), O_CREAT | O_WRONLY | O_TRUNC, 0666);
-            if (fd < 0)
-            {
-                perror("open dest");
-                continue;
-            }
-
-            cout << "Downloading " << filename << " (" << filesize << " bytes) using "
-                 << seeders.size() << " seeder(s)\n";
-
-            if (current_user.empty())
-            {
-                cout << "Error: You must be logged in to download a file.\n";
-                close(fd);
-                continue;
-            }
-
-            auto dl = make_shared<DownloadStatus>(groupid, filename, dest_path, total_pieces);
+            int total_pieces = (int)((filesize + (protocol::PIECE_SIZE - 1)) / protocol::PIECE_SIZE);
+            auto dl = make_shared<DownloadStatus>(groupid, filename, dest_path, (size_t)total_pieces);
             {
                 lock_guard<mutex> lock(downloads_mtx);
                 user_downloads[current_user].push_back(dl);
             }
 
-            std::atomic<int> next_piece(0);
-            std::mutex cout_mutex;
+            // The actual transfer runs on a detached background thread (see
+            // run_download_worker) so this prompt returns immediately and
+            // show_downloads can report real in-progress state - re-issuing
+            // the same command against the same dest_path resumes it via
+            // the .piecemap sidecar rather than starting over.
+            thread(run_download_worker, groupid, filename, dest_path, filesize, filehash,
+                   piece_hashes, seeders, dl, trackers, current_user, current_password, my_arg)
+                .detach();
 
-            auto worker = [&](int tid)
-            {
-                while (true)
-                {
-                    int i = next_piece.fetch_add(1);
-                    if (i >= total_pieces)
-                        break;
-
-                    const int MAX_ATTEMPTS = 4;
-                    int attempt = 0;
-                    bool ok = false;
-                    while (attempt < MAX_ATTEMPTS && !ok)
-                    {
-                        int seeder_idx = (i + attempt) % seeders.size();
-                        const string &peer = seeders[seeder_idx];
-
-                        vector<char> piece;
-                        string err = request_piece_from_peer(peer, filename, i, protocol::PIECE_SIZE, piece);
-                        if (!err.empty())
-                        {
-                            attempt++;
-                            this_thread::sleep_for(chrono::milliseconds(200 * attempt));
-                            continue;
-                        }
-
-                        string h = sha1_hex(piece.data(), piece.size());
-                        if (i < piece_hashes.size() && h != piece_hashes[i])
-                        {
-                            {
-                                std::lock_guard<std::mutex> lock(cout_mutex);
-                                cout << "Thread " << tid << ": Hash mismatch on piece " << i << ". Retrying." << endl;
-                            }
-                            attempt++;
-                            this_thread::sleep_for(chrono::milliseconds(100 * attempt));
-                            continue;
-                        }
-
-                        if (pwrite(fd, piece.data(), piece.size(), (off_t)i * protocol::PIECE_SIZE) < 0)
-                        {
-                            perror("pwrite");
-                            attempt++;
-                            this_thread::sleep_for(chrono::milliseconds(100 * attempt));
-                            continue;
-                        }
-
-                        {
-                            std::lock_guard<std::mutex> lock(cout_mutex);
-                            cout << "Thread " << tid << ": Piece " << i + 1 << "/" << total_pieces << " OK\n";
-                        }
-
-                        dl->completed_pieces++;
-                        ok = true;
-                    }
-
-                    if (!ok)
-                    {
-                        std::lock_guard<std::mutex> lock(cout_mutex);
-                        cout << "Thread " << tid << ": Failed to download piece " << i << " after retries\n";
-                    }
-                }
-            };
-
-            unsigned int hw = std::thread::hardware_concurrency();
-            int hw_threads = hw ? (int)hw : 4;
-            int seed_factor = std::max(1, (int)seeders.size() * 2);
-            int num_threads = std::min(seed_factor, hw_threads * 2);
-            num_threads = std::min(num_threads, protocol::MAX_DOWNLOAD_THREADS);
-
-            vector<thread> threads;
-            for (int t = 0; t < num_threads; t++)
-            {
-                threads.emplace_back(worker, t);
-            }
-            for (auto &th : threads)
-                th.join();
-
-            close(fd);
-
-            string finalhash = sha1_hex_file(dest_path);
-            if (finalhash == filehash)
-            {
-                cout << "Download complete, verified SHA1: " << finalhash << endl;
-                {
-                    lock_guard<mutex> lock(downloads_mtx);
-                    dl->finished = true;
-                }
-
-                cout << "Download complete. Registering as a new seeder..." << endl;
-
-                // Without this, the tracker would list us as a seeder for
-                // `filename` but our own listener would refuse every
-                // REQUEST_PIECE for it: file_paths only knows the file
-                // under `filename`, not the dest_path it was actually
-                // downloaded to.
-                {
-                    lock_guard<mutex> lock(file_paths_mtx);
-                    file_paths[filename] = dest_path;
-                }
-
-                size_t new_filesize = 0;
-                vector<string> new_piece_hashes = compute_piece_hashes(dest_path, new_filesize);
-                string new_full_hash = sha1_hex_file(dest_path);
-
-                if (!new_full_hash.empty())
-                {
-
-                    string auto_upload_cmd = "upload_file " + groupid + " " + filename + " " + to_string(new_filesize) + " " + new_full_hash;
-                    for (const auto &h : new_piece_hashes)
-                    {
-                        auto_upload_cmd += " " + h;
-                    }
-                    auto_upload_cmd += "\n";
-
-                    if (send(sockfd, auto_upload_cmd.c_str(), auto_upload_cmd.size(), 0) < 0)
-                    {
-                        perror("[client] auto-upload send failed");
-                    }
-                    else
-                    {
-
-                        char temp_buf[2048];
-                        int n_temp = recv(sockfd, temp_buf, sizeof(temp_buf) - 1, 0);
-                        if (n_temp > 0)
-                        {
-                            temp_buf[n_temp] = '\0';
-                            cout << "Tracker confirmation: " << string(temp_buf, n_temp);
-                        }
-                    }
-                }
-                else
-                {
-                    cout << "Could not hash the downloaded file to register as seeder." << endl;
-                }
-            }
-            else
-            {
-                cout << "Download finished but hash mismatch! Expected " << filehash
-                     << " got " << finalhash << endl;
-            }
-            // for testing only
-            /* auto end = chrono::steady_clock::now();
-        double elapsed_s = chrono::duration_cast<chrono::milliseconds>(end - start).count() / 1000.0;
-
-        // compute throughput (MB/s)
-        double throughput = (filesize / (1024.0 * 1024.0)) / elapsed_s;
-
-        cout << "Download finished in " << elapsed_s << " seconds" << endl;
-        cout << "Throughput: " << throughput << " MB/s" << endl;*/
-            //
+            cout << "Download started in background (" << total_pieces
+                 << " pieces). Use show_downloads to check progress.\n";
             continue;
         }
         else if (tokens[0] == "show_downloads")
@@ -882,11 +1054,15 @@ int main(int argc, char *argv[])
                     for (auto &dl : it->second)
                     {
                         int completed = dl->completed_pieces.load();
-                        cout << "[" << (dl->finished ? "C" : "D") << "] "
+                        bool finished = dl->finished.load();
+                        bool failed = dl->failed.load();
+                        char code = finished ? 'C' : (failed ? 'F' : 'D');
+                        string status = finished ? "Completed" : (failed ? "Failed" : "In Progress");
+                        cout << "[" << code << "] "
                              << "[" << dl->groupid << "] "
                              << dl->filename << " "
                              << completed << "/" << dl->total_pieces << " pieces "
-                             << (dl->finished ? "(Completed)" : "(In Progress)")
+                             << "(" << status << ")"
                              << endl;
                     }
                 }
@@ -911,6 +1087,7 @@ int main(int argc, char *argv[])
             }
 
             current_user.clear();
+            current_password.clear();
             cout << "Logged out successfully.\n";
         }
 
@@ -957,10 +1134,12 @@ int main(int argc, char *argv[])
         if (tokens[0] == "login" && tracker_reply.find("Login successful") != string::npos)
         {
             current_user = tokens[1];
+            current_password = tokens[2];
         }
         if (tokens[0] == "logout" && tracker_reply.find("Logout successful") != string::npos)
         {
             current_user.clear();
+            current_password.clear();
         }
     }
 

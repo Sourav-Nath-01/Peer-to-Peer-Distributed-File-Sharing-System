@@ -12,3 +12,6 @@ client
 # Runtime artifacts from local testing (downloaded files, uploaded test payloads)
 downloads/
 *.bin
+
+# Tracker persistence (WAL + snapshots) - regenerated at runtime, per replica
+data/

@@ -13,6 +13,8 @@ after a successful download.
 ├── CMakeLists.txt          # single build: builds both binaries into build/bin/
 ├── config/
 │   └── tracker_info.txt    # "<ip> <port>" per line, one per tracker replica
+├── data/                    # runtime only, gitignored: per-tracker WAL + snapshot
+│   └── tracker<N>/
 ├── docs/
 │   └── performance-analysis-report.pdf
 ├── scripts/
@@ -25,10 +27,10 @@ after a successful download.
     │   ├── sha1.{h,cpp}      # SHA1 (piece/file integrity + PBKDF2 primitive)
     │   └── crypto.{h,cpp}    # PBKDF2-HMAC-SHA1 password hashing
     ├── tracker/
-    │   ├── tracker.h         # Tracker/User/Group/FileInfo state
-    │   └── tracker.cpp       # control-plane server + inter-tracker sync
+    │   ├── tracker.h         # Tracker/User/Group/FileInfo state (Lamport-versioned)
+    │   └── tracker.cpp       # control-plane server, WAL/snapshot persistence, inter-tracker sync
     └── client/
-        └── client.cpp        # REPL, tracker control connection, piece listener/fetcher
+        └── client.cpp        # REPL, tracker control connection, background downloads, piece listener/fetcher
 ```
 
 ## Build
@@ -98,8 +100,11 @@ Tracker confirmation: File uploaded successfully
 **File sharing** — `upload_file <group_id> <file_path>` (registers
 metadata: size, full SHA1, per-piece SHA1s, with the tracker) ·
 `list_files <group_id>` · `download_file <group_id> <filename> <dest_path>`
-(parallel multi-seeder download, verified, auto-registers as seeder) ·
-`show_downloads` · `stop_share <group_id> <filename>`
+(parallel multi-seeder download that runs in the background and
+auto-registers as seeder on completion — re-running the same command
+against the same `dest_path` resumes an interrupted download instead of
+starting over) · `show_downloads` (real in-progress state, not just a
+before/after snapshot) · `stop_share <group_id> <filename>`
 
 There is deliberately **no network `quit` command** — shutting a tracker
 down is a local action typed into its own console, not something a remote,
@@ -114,9 +119,10 @@ One slow or hostile client cannot block others' requests, though at very
 high connection counts thread-per-client is the first thing that would
 need to change (see Roadmap).
 
-**Metadata organization.** In-memory `unordered_map`s for users and
-groups, `unordered_set`s for members/requests/seeders, all behind a
-single mutex.
+**Metadata organization.** `unordered_map`s for users and groups; group
+membership, join requests, and file seeders are each an
+`unordered_map<user, VersionedPresence>` (see Tracker synchronization
+below) rather than a plain set, all behind a single mutex.
 
 **Password storage.** Passwords are never stored, synchronized, or
 logged in plaintext — `create_user`/`login` hash with PBKDF2-HMAC-SHA1
@@ -133,17 +139,38 @@ below), not just described:
    `accept_request`, `leave_group`, `upload_file`, `stop_share`, ...)
    immediately pushes one `SYNC <record>` line to the peer tracker, using
    the same per-record token format (`USER`, `ADDR`, `GROUP`, `MEMBER`,
-   `MEMBER_LEAVE`, `REQUEST`, `ACCEPT`, `FILE`, `SEEDER`, `STOP_SHARE`)
-   that the full-state snapshot uses, so one parser (`apply_serialized_state`)
-   handles both paths.
+   `REQUEST`, `FILE`, `SEEDER`) that the full-state snapshot uses, so one
+   parser (`apply_serialized_state`) handles both paths.
 2. **Periodic full sync** — every 5s, each tracker pulls its peer's
    entire state over a fresh connection and merges it in, to reconcile
    anything a dropped real-time push missed (e.g. the peer was down at
    the moment of the event).
 
-   *Known limitation:* the merge is a plain union with no version
-   vectors or tombstones, so a delete that races an insert can still
-   resurrect state. Real convergence is future work — see Roadmap.
+   Every mutable fact — is this user logged in, is this group deleted, is
+   this user a member/requester/seeder — carries a Lamport clock version
+   and the id of the tracker replica that wrote it (see
+   `VersionedPresence` in `tracker.h`). A merge always keeps the
+   higher-versioned record, ties broken by replica id, and a *deletion is
+   a record too* (`present=0`/`deleted=1`) rather than an erase — so it
+   propagates and survives a full-state pull instead of just vanishing
+   locally. This is deliberately **not** full vector clocks (it can't
+   distinguish concurrent writes from causally-ordered ones), but it is
+   enough to make merges deterministic and to stop a stale replica from
+   resurrecting something the other replica deleted — see Verified
+   behavior. A tombstoned record is kept forever rather than garbage
+   collected once both replicas are known to have converged; at this
+   project's scale that's an accepted simplification, not an oversight.
+
+**Persistence.** Every record a tracker applies — its own commands and
+records synced in from its peer alike — is appended to a per-replica
+write-ahead log (`data/tracker<N>/state.wal`) before that connection's
+handler returns, using the exact same record format used everywhere
+else. A background thread rotates the WAL into a fresh
+`state.snapshot` (one `serialize_state()` dump) every 20s, so the log
+never grows unbounded and a restart replays quickly. On startup, a
+tracker loads its snapshot then replays whatever WAL has accumulated
+since — through the same version-guarded merge used for peer sync, so
+replay is naturally idempotent even if it overlaps the snapshot.
 
 **Parallel downloads.** Files are split into 512 KiB pieces
 (`protocol::PIECE_SIZE`). A client spawns up to
@@ -163,6 +190,21 @@ fallback to an attacker-supplied path, so a `REQUEST_PIECE` for a
 filename the peer doesn't recognize is rejected rather than opened from
 disk directly.
 
+**Background downloads and resume.** The actual transfer runs on a
+detached thread (see `run_download_worker` in `client.cpp`), so
+`download_file` returns the prompt immediately and `show_downloads`
+reports real in-progress piece counts rather than only ever showing a
+finished transfer. That thread opens its *own* tracker connection
+(logging itself back in) for the final auto-upload registration call —
+never the interactive REPL's shared socket, since two threads
+writing/reading one connection unsynchronized would corrupt the
+protocol. Progress is tracked in a `.piecemap` sidecar next to the
+destination file (one byte per piece, written the moment that piece is
+hash-verified and durably `pwrite`n); re-running the same
+`download_file` command against the same destination re-verifies
+whatever the sidecar claims to have (a hard kill mid-write can't make a
+corrupt piece look done) and fetches only what's still missing.
+
 ## Verified behavior
 
 The claims above aren't just descriptions — they were exercised
@@ -178,27 +220,62 @@ end-to-end against the built binaries:
   tracker 2 is not running (so the real-time push has nowhere to go),
   then start tracker 2 — it picks up that state on its own via the
   periodic pull, with no client ever having talked to it directly.
+- **Crash recovery**: create state, `kill -9` the tracker mid-session,
+  restart it, and confirm the WAL replay alone reconstructs it.
+- **Snapshot rotation**: after the 20s snapshot interval, the WAL is
+  confirmed truncated to empty and the snapshot alone (WAL deliberately
+  blanked first) is enough to recover full state on restart.
+- **No resurrection**: create a group, partition tracker 2 away (killed),
+  delete the group on tracker 1, then bring tracker 2 back — tracker 2
+  recovers its own *stale* pre-partition copy of the group from its own
+  WAL first, and only after the periodic full sync from tracker 1
+  converges does it correctly show the group gone. This is the exact
+  failure mode called out as a known limitation before Phase 1 (a delete
+  racing an insert/stale-add), now closed.
+- **Background downloads are actually concurrent with the REPL**:
+  `download_file` returns immediately and a `show_downloads` issued while
+  a transfer is still running reports real partial piece counts, not just
+  a finished/not-finished snapshot.
+- **Resume from a genuine mid-transfer kill**: a download is `kill -9`'d
+  partway through, the client is restarted, and re-issuing the identical
+  `download_file` command reports `Resuming: N/M pieces already verified`
+  for the exact count that had landed before the kill, fetches only the
+  remainder, and finishes with a correct SHA1.
 - **Malformed/hostile input does not crash the tracker**: garbage ports
   on `login`, non-numeric sizes on `upload_file`, and an unauthenticated
   `quit` over a raw socket all get rejected with an error reply instead
   of taking the process down.
+- **A `download_file` error reply no longer hangs the client forever**:
+  found during Phase 1 testing — the reply-reader only knew how to
+  recognize a *successful* two-line reply, so any single-line error
+  (e.g. downloading a file before its upload has finished) had no
+  terminator it could detect and blocked on `recv()` indefinitely. Fixed
+  with a short idle-timeout fallback once no more bytes arrive.
 
 ## Roadmap
 
-This is Phase 0 of a larger plan (repo hygiene + closing the gap
-between what the tracker sync claimed to do and what it actually did).
-Later phases replace the hand-rolled tracker replication with a
-from-scratch Raft implementation, add rarest-first piece scheduling and
-choking, move to BLAKE3 + content addressing, and eventually go
-trackerless with a Kademlia DHT and NAT traversal. Current known
-limitations, carried forward as future work rather than silently
-glossed over:
+Phase 0 was repo hygiene plus closing the gap between what tracker sync
+claimed to do and what it actually did. Phase 1 (this state) made those
+claims durable: a write-ahead log + periodic snapshot survive a hard
+kill, Lamport-clock-tagged tombstones stop deletes from resurrecting,
+downloads run in the background with real progress, and an interrupted
+download resumes instead of restarting. Later phases replace the
+hand-rolled tracker replication with a from-scratch Raft implementation,
+add rarest-first piece scheduling and choking, move to BLAKE3 + content
+addressing, and eventually go trackerless with a Kademlia DHT and NAT
+traversal. Current known limitations, carried forward as future work
+rather than silently glossed over:
 
-- Metadata is in-memory only — a tracker restart loses all state (no
-  WAL/snapshot persistence yet).
-- Tracker replication is last-writer-wins-by-union, not a version-vector
-  merge — concurrent delete/insert races are not fully resolved.
-- Piece scheduling is round-robin, not rarest-first.
-- No resume support for an interrupted download.
+- Replication is Lamport-clock LWW per fact, not full vector clocks or a
+  real consensus protocol — it can't distinguish concurrent writes from
+  causally-ordered ones, and there is no leader/quorum guarantee. Raft
+  (Phase 3) is the intended replacement.
+- Tombstones are retained forever rather than garbage-collected once
+  both replicas are known to have converged.
+- Piece scheduling is round-robin, not rarest-first, and there is no
+  choking/tit-for-tat.
 - Thread-per-client tracker I/O won't scale past a few thousand
   concurrent connections.
+- The interactive REPL's own output isn't synchronized against a
+  background download thread's progress lines — output can interleave
+  cosmetically (not a correctness issue, just untidy in a busy terminal).
