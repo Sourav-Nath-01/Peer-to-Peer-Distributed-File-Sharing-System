@@ -254,6 +254,10 @@ end-to-end against the built binaries:
 
 ## Roadmap
 
+The full phase-by-phase implementation plan (technical detail, file-level
+notes, what each phase deletes/replaces) lives in [`ROADMAP.md`](ROADMAP.md).
+This section is the short version.
+
 Phase 0 was repo hygiene plus closing the gap between what tracker sync
 claimed to do and what it actually did. Phase 1 (this state) made those
 claims durable: a write-ahead log + periodic snapshot survive a hard
