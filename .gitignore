@@ -1,0 +1,8 @@
+# Build artifacts
+*.o
+tracker/tracker
+client/client
+
+# Editor / OS
+.vscode/
+*.swp

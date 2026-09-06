@@ -180,3 +180,26 @@ std::string sha1_hex_file(const std::string &path) {
     sha.digest(out);
     return to_hex_lower(out, 20);
 }
+
+// --- Incremental interface -------------------------------------------------
+//
+// A thin wrapper around the SHA1 class above so callers can hash data that
+// arrives in chunks without knowing anything about the internal state.
+
+struct SHA1Stream::Impl {
+    SHA1 sha;
+};
+
+SHA1Stream::SHA1Stream() : impl_(new Impl()) {}
+
+SHA1Stream::~SHA1Stream() = default;
+
+void SHA1Stream::update(const void *data, std::size_t len) {
+    impl_->sha.update((const uint8_t *)data, len);
+}
+
+std::string SHA1Stream::final_hex() {
+    uint8_t out[20];
+    impl_->sha.digest(out);
+    return to_hex_lower(out, 20);
+}
